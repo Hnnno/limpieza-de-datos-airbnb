@@ -104,6 +104,9 @@ def test_safe_qcut_handles_tied_edges():
     assert set(segments.dropna().unique()).issubset(
         {"económico", "moderado", "premium", "lujo"}
     )
+    assert segments.loc[prices.eq(100)].nunique() == 1
+    reversed_segments = safe_qcut(prices.iloc[::-1], q=4)
+    assert reversed_segments.loc[prices.eq(100)].nunique() == 1
 
 
 def test_iqr_by_room_type_does_not_flag_typical_expensive_group():
@@ -167,6 +170,29 @@ def test_map_superhost_reports_unrecognized():
     assert report["n_no_reconocidos"] == 1
 
 
+def test_map_superhost_accepts_numeric_flags_with_nulls():
+    series = pd.Series([1.0, 0.0, np.nan, 1, 0])
+    mapped, report = map_superhost(series)
+    assert bool(mapped.iloc[0]) is True
+    assert bool(mapped.iloc[1]) is False
+    assert pd.isna(mapped.iloc[2])
+    assert bool(mapped.iloc[3]) is True
+    assert bool(mapped.iloc[4]) is False
+    assert report["valores_no_reconocidos"] == []
+
+
+def test_blank_neighbourhoods_are_dropped(sample_listings):
+    df = sample_listings.copy()
+    blank = df.iloc[[0]].copy()
+    blank["id"] = 999
+    blank["neighbourhood_cleansed"] = "   "
+    blank["price"] = "$150.00"
+    df = pd.concat([df, blank], ignore_index=True)
+    result = clean_listings(df)
+    assert 999 not in set(result.df_completo["id"])
+    assert result.df_completo["neighbourhood_cleansed"].isna().sum() == 0
+
+
 def test_pipeline_on_synthetic_fixture(sample_listings):
     result = clean_listings(sample_listings)
     assert result.report["price"]["n_failed"] >= 1
@@ -191,6 +217,41 @@ def test_find_listings_path_looks_in_cwd_and_raw(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     found = find_listings_path(tmp_path)
     assert found == target.resolve()
+
+
+def test_run_pipeline_uses_root_for_input_discovery(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    project.mkdir()
+    other.mkdir()
+    (project / "src").mkdir()
+    (project / "src" / "cleaning.py").write_text("# marker\n", encoding="utf-8")
+    raw_dir = project / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    sample = pd.DataFrame(
+        {
+            "id": [1],
+            "name": ["Depto"],
+            "neighbourhood_cleansed": ["Palermo"],
+            "room_type": ["Entire home/apt"],
+            "price": ["$100.00"],
+            "minimum_nights": [1],
+            "maximum_nights": [10],
+            "number_of_reviews": [2],
+            "review_scores_rating": [4.5],
+            "availability_365": [20],
+            "host_is_superhost": ["t"],
+            "accommodates": [2],
+            "bedrooms": [1],
+            "bathrooms": [1.0],
+        }
+    )
+    listings = raw_dir / "listings.csv.gz"
+    sample.to_csv(listings, index=False, compression="gzip")
+    monkeypatch.chdir(other)
+    result = run_pipeline(root=project, export=False)
+    assert result.listings_path == listings.resolve()
+    assert result.report["filas_originales"] == 1
 
 
 @pytest.mark.skipif(not REAL_LISTINGS.exists(), reason="listings.csv.gz no está en el repo")

@@ -39,8 +39,8 @@ PRICE_SEGMENT_LABELS = ["económico", "moderado", "premium", "lujo"]
 
 SPANISH_PARTICLES = {"de", "del", "la", "las", "los"}
 
-SUPERHOST_TRUE = {"t", "true", "1", "yes", "y", "si", "sí"}
-SUPERHOST_FALSE = {"f", "false", "0", "no", "n"}
+SUPERHOST_TRUE = {"t", "true", "1", "1.0", "yes", "y", "si", "sí"}
+SUPERHOST_FALSE = {"f", "false", "0", "0.0", "no", "n"}
 
 CURRENCY_RE = re.compile(r"[^\d,.\-]")
 IQR_MIN_GROUP_SIZE = 8
@@ -260,17 +260,30 @@ def normalize_neighbourhoods(series: pd.Series) -> tuple[pd.Series, dict[str, in
     return normalized, report
 
 
+def _superhost_key(value: Any) -> str | None:
+    """Normaliza un flag de superhost, incluyendo 1/0 y 1.0/0.0."""
+    if pd.isna(value):
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return "t" if bool(value) else "f"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    if isinstance(value, (float, np.floating)):
+        if float(value).is_integer():
+            return str(int(value))
+        return str(value).strip().lower()
+    return str(value).strip().lower()
+
+
 def map_superhost(series: pd.Series) -> tuple[pd.Series, dict[str, Any]]:
     """Mapea ``host_is_superhost`` y reporta valores no reconocidos."""
     unique_values = [value for value in series.dropna().unique().tolist()]
     unrecognized: list[Any] = []
 
     def _map_one(value: Any) -> Any:
-        if pd.isna(value):
+        key = _superhost_key(value)
+        if key is None:
             return pd.NA
-        if isinstance(value, (bool, np.bool_)):
-            return bool(value)
-        key = str(value).strip().lower()
         if key in SUPERHOST_TRUE:
             return True
         if key in SUPERHOST_FALSE:
@@ -279,9 +292,7 @@ def map_superhost(series: pd.Series) -> tuple[pd.Series, dict[str, Any]]:
 
     mapped = series.map(_map_one)
     for value in unique_values:
-        key = str(value).strip().lower()
-        if isinstance(value, (bool, np.bool_)):
-            continue
+        key = _superhost_key(value)
         if key not in SUPERHOST_TRUE and key not in SUPERHOST_FALSE:
             unrecognized.append(value)
 
@@ -356,28 +367,26 @@ def safe_qcut(
         return result
 
     n_valid = int(valid.shape[0])
-    n_bins = min(q, n_valid)
-    if n_bins < 1:
+    n_unique = int(valid.nunique())
+    if n_valid < 1:
+        return result
+    if n_unique <= 1 or min(q, n_valid) <= 1:
+        result.loc[valid.index] = labels[0]
         return result
 
-    ranked = valid.rank(method="first")
+    n_bins = min(q, n_valid)
     try:
-        if n_bins == 1:
-            cut = pd.Series(labels[0], index=valid.index)
-        else:
-            used_labels = labels[:n_bins] if len(labels) >= n_bins else None
-            cut = pd.qcut(ranked, q=n_bins, labels=used_labels)
-    except ValueError:
         cut = pd.qcut(valid, q=n_bins, duplicates="drop")
-        if hasattr(cut, "cat"):
-            n_actual = len(cut.cat.categories)
-            rename = {
-                category: labels[index] if index < len(labels) else str(category)
-                for index, category in enumerate(cut.cat.categories)
-            }
-            cut = cut.cat.rename_categories(rename)
-            _ = n_actual
-    result.loc[cut.index] = cut.astype("object")
+    except ValueError:
+        cut = pd.qcut(valid.rank(method="average"), q=n_bins, duplicates="drop")
+
+    categories = list(cut.cat.categories)
+    rename = {
+        category: labels[index] if index < len(labels) else f"segmento_{index + 1}"
+        for index, category in enumerate(categories)
+    }
+    labeled = cut.cat.rename_categories(rename)
+    result.loc[labeled.index] = labeled.astype("object")
     return result
 
 
@@ -508,9 +517,12 @@ def coerce_numeric_columns(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
-def load_raw_listings(path: Path | str | None = None) -> tuple[pd.DataFrame, Path]:
+def load_raw_listings(
+    path: Path | str | None = None,
+    start: Path | str | None = None,
+) -> tuple[pd.DataFrame, Path]:
     """Carga el CSV comprimido desde la ruta dada o la búsqueda estándar."""
-    listings_path = Path(path) if path is not None else find_listings_path()
+    listings_path = Path(path) if path is not None else find_listings_path(start)
     df_raw = pd.read_csv(listings_path, low_memory=False)
     return df_raw, listings_path
 
@@ -543,6 +555,12 @@ def clean_listings(df_raw: pd.DataFrame) -> CleaningResult:
     n_before_filters = len(df)
     df = df.dropna(subset=["price"]).copy()
     df = df.loc[df["price"] > 0].copy()
+
+    # Normalizar antes de filtrar barrios: un nombre en blanco no es nulo
+    # hasta pasar por normalize_neighbourhood_name.
+    neighbourhoods, barrio_report = normalize_neighbourhoods(df["neighbourhood_cleansed"])
+    df["neighbourhood_cleansed"] = neighbourhoods
+    report["barrios"] = barrio_report
     df = df.dropna(subset=["neighbourhood_cleansed"]).copy()
     report["filas_sin_precio_o_barrio"] = int(n_before_filters - len(df))
 
@@ -554,10 +572,6 @@ def clean_listings(df_raw: pd.DataFrame) -> CleaningResult:
 
     df, impute_report = impute_median_by_group(df, IMPUTE_COLUMNS, group_col="room_type")
     report["imputacion"] = impute_report
-
-    neighbourhoods, barrio_report = normalize_neighbourhoods(df["neighbourhood_cleansed"])
-    df["neighbourhood_cleansed"] = neighbourhoods
-    report["barrios"] = barrio_report
 
     unexpected_nulls = {
         column: int(df[column].isna().sum())
@@ -625,7 +639,7 @@ def run_pipeline(
     """Carga, limpia y opcionalmente exporta ambos datasets."""
     project_root = find_project_root(root)
     ensure_output_dirs(project_root)
-    df_raw, resolved_path = load_raw_listings(listings_path)
+    df_raw, resolved_path = load_raw_listings(listings_path, start=project_root)
     result = clean_listings(df_raw)
     result.listings_path = resolved_path
     if export:

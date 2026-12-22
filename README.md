@@ -91,7 +91,7 @@ Se exportan dos archivos:
 ### 8. Columnas derivadas
 - `es_dpto_completo` — el listado es `Entire home/apt`
 - `tiene_resenas` — tiene al menos una reseña
-- `segmento_precio` — cuartiles `económico` / `moderado` / `premium` / `lujo`, usando `rank(method="first")` para evitar `ValueError: Bin edges must be unique`
+- `segmento_precio` — cuartiles `económico` / `moderado` / `premium` / `lujo`, con `pd.qcut(..., duplicates="drop")` y etiquetas dinámicas para evitar `ValueError: Bin edges must be unique`
 
 ---
 
