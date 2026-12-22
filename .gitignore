@@ -1,0 +1,7 @@
+.ipynb_checkpoints/
+__pycache__/
+data/clean/*.csv
+img/*.png
+.pytest_cache/
+.venv/
+.ruff_cache/
